@@ -975,6 +975,12 @@ export class ReolinkCamera
 
   // Video stream properties
   protected cachedVideoStreamOptions?: UrlMediaStreamOptions[];
+  // Timestamp cachedVideoStreamOptions was last populated. Without this the
+  // cache never expires on its own: it's only cleared when something breaks
+  // (a 400 rejection) or on explicit user action, never when something
+  // *recovers* — so a stream that comes back healthy upstream (e.g. in
+  // nodelink-js) can still be permanently hidden here unless this is checked.
+  private cachedVideoStreamOptionsAt?: number;
   protected fetchingStreamsPromise:
     | Promise<UrlMediaStreamOptions[]>
     | undefined;
@@ -3802,8 +3808,16 @@ export class ReolinkCamera
 
   async getVideoStreamOptions(): Promise<UrlMediaStreamOptions[]> {
     const logger = this.getBaichuanLogger();
+    // Matches nodelink-js's own rejected-stream-profile TTL, so a periodic
+    // re-check here has a chance to actually observe a recovery there.
+    const CACHED_VIDEO_STREAM_OPTIONS_TTL_MS = 3 * 60 * 1000;
 
-    if (this.cachedVideoStreamOptions?.length) {
+    if (
+      this.cachedVideoStreamOptions?.length &&
+      this.cachedVideoStreamOptionsAt !== undefined &&
+      Date.now() - this.cachedVideoStreamOptionsAt <
+        CACHED_VIDEO_STREAM_OPTIONS_TTL_MS
+    ) {
       return this.cachedVideoStreamOptions;
     }
 
@@ -4001,6 +4015,7 @@ export class ReolinkCamera
           );
         } else {
           this.cachedVideoStreamOptions = streams;
+          this.cachedVideoStreamOptionsAt = Date.now();
         }
         return streams;
       } finally {
