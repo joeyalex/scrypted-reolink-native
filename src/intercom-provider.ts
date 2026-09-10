@@ -63,7 +63,10 @@ export class ReolinkNativeIntercom
     // Already auto-enabled once with this token
     if (this.hasEnabledMixin[device.id] === AUTO_INCLUDE_TOKEN) return;
 
-    const match = await this.canMixin(device.type, device.interfaces);
+    const match = await this.canMixin(
+      device.type as ScryptedDeviceType,
+      device.interfaces,
+    );
     if (!match) return;
 
     // Only auto-enable for cameras provided by our own plugin
