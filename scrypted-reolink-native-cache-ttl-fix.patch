@@ -1,0 +1,136 @@
+diff --git a/src/camera.ts b/src/camera.ts
+index 082e525..3aa1d1d 100644
+--- a/src/camera.ts
++++ b/src/camera.ts
+@@ -100,13 +100,13 @@ import {
+   convertDebugLogsToApiOptions,
+   getApiRelevantDebugLogs,
+   getDebugLogChoices,
+ } from "./debug-options";
+ import { EMAIL_PUSH_SERVER_NATIVE_ID } from "./email-push-server-device";
+ import ReolinkNativePlugin from "./main";
+-import { ReolinkNativeMultiFocalDevice } from "./multiFocal";
++import { ReolinkNativeMultiFocalDevice } from "./multifocal";
+ import { ReolinkNativeNvrDevice } from "./nvr";
+ import { ReolinkPtzPresets } from "./presets";
+ import {
+   createRfc4571MediaObjectFromStreamManager,
+   selectStreamOption,
+   StreamManager,
+@@ -972,12 +972,18 @@ export class ReolinkCamera
+   forceNewSnapshot: boolean = false;
+ 
+   public cachedCapabilities: DeviceCapabilities | undefined;
+ 
+   // Video stream properties
+   protected cachedVideoStreamOptions?: UrlMediaStreamOptions[];
++  // Timestamp cachedVideoStreamOptions was last populated. Without this the
++  // cache never expires on its own: it's only cleared when something breaks
++  // (a 400 rejection) or on explicit user action, never when something
++  // *recovers* — so a stream that comes back healthy upstream (e.g. in
++  // nodelink-js) can still be permanently hidden here unless this is checked.
++  private cachedVideoStreamOptionsAt?: number;
+   protected fetchingStreamsPromise:
+     | Promise<UrlMediaStreamOptions[]>
+     | undefined;
+   protected lastNetPortCacheAttempt: number = 0;
+   protected netPortCacheBackoffMs: number = 5000; // 5 seconds backoff on failure
+ 
+@@ -3799,14 +3805,22 @@ export class ReolinkCamera
+       return rtspUrl;
+     }
+   }
+ 
+   async getVideoStreamOptions(): Promise<UrlMediaStreamOptions[]> {
+     const logger = this.getBaichuanLogger();
++    // Matches nodelink-js's own rejected-stream-profile TTL, so a periodic
++    // re-check here has a chance to actually observe a recovery there.
++    const CACHED_VIDEO_STREAM_OPTIONS_TTL_MS = 3 * 60 * 1000;
+ 
+-    if (this.cachedVideoStreamOptions?.length) {
++    if (
++      this.cachedVideoStreamOptions?.length &&
++      this.cachedVideoStreamOptionsAt !== undefined &&
++      Date.now() - this.cachedVideoStreamOptionsAt <
++        CACHED_VIDEO_STREAM_OPTIONS_TTL_MS
++    ) {
+       return this.cachedVideoStreamOptions;
+     }
+ 
+     // If there's already a fetch in progress, return the existing promise
+     if (this.fetchingStreamsPromise) {
+       return this.fetchingStreamsPromise;
+@@ -3998,12 +4012,13 @@ export class ReolinkCamera
+           logger.warn(
+             `Stream enumeration did not complete (${streams.length} source(s) found). ` +
+               `Not caching — the next request will retry.`,
+           );
+         } else {
+           this.cachedVideoStreamOptions = streams;
++          this.cachedVideoStreamOptionsAt = Date.now();
+         }
+         return streams;
+       } finally {
+         // Always clear the promise when done (success or failure)
+         this.fetchingStreamsPromise = undefined;
+       }
+diff --git a/src/intercom-provider.ts b/src/intercom-provider.ts
+index 96c8b92..768f899 100644
+--- a/src/intercom-provider.ts
++++ b/src/intercom-provider.ts
+@@ -60,13 +60,16 @@ export class ReolinkNativeIntercom
+   private async maybeEnableMixin(device: ScryptedDevice) {
+     if (!device || device.mixins?.includes(this.id)) return;
+ 
+     // Already auto-enabled once with this token
+     if (this.hasEnabledMixin[device.id] === AUTO_INCLUDE_TOKEN) return;
+ 
+-    const match = await this.canMixin(device.type, device.interfaces);
++    const match = await this.canMixin(
++      device.type as ScryptedDeviceType,
++      device.interfaces,
++    );
+     if (!match) return;
+ 
+     // Only auto-enable for cameras provided by our own plugin
+     const camera = this.plugin?.camerasMap?.get(device.id);
+     if (!camera) return;
+ 
+diff --git a/src/main.ts b/src/main.ts
+index 71bd6e4..1590b55 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -44,13 +44,13 @@ import {
+   EmailPushServerDevice,
+ } from "./email-push-server-device";
+ import {
+   INTERCOM_PROVIDER_NATIVE_ID,
+   ReolinkNativeIntercom,
+ } from "./intercom-provider";
+-import { ReolinkNativeMultiFocalDevice } from "./multiFocal";
++import { ReolinkNativeMultiFocalDevice } from "./multifocal";
+ import { ReolinkNativeNvrDevice } from "./nvr";
+ import {
+   batteryCameraSuffix,
+   batteryMultifocalSuffix,
+   cameraSuffix,
+   getDeviceInterfaces,
+diff --git a/src/nvr.ts b/src/nvr.ts
+index 1663aec..dccfbe1 100644
+--- a/src/nvr.ts
++++ b/src/nvr.ts
+@@ -26,13 +26,13 @@ import { ReolinkCamera } from "./camera";
+ import {
+   convertDebugLogsToApiOptions,
+   getApiRelevantDebugLogs,
+   getDebugLogChoices,
+ } from "./debug-options";
+ import ReolinkNativePlugin from "./main";
+-import { ReolinkNativeMultiFocalDevice } from "./multiFocal";
++import { ReolinkNativeMultiFocalDevice } from "./multifocal";
+ import {
+   batteryCameraSuffix,
+   batteryMultifocalSuffix,
+   cameraSuffix,
+   getDeviceInterfaces,
+   multifocalSuffix,
