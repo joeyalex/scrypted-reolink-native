@@ -13,11 +13,22 @@ Local repo layout this assumes: `scrypted-reolink-native/` and
 
 ## Patch files
 
-- `nodelink-js-reconnect-uid-fixes.patch` — 4 fixes, all in `nodelink-js`
+- `nodelink-js-reconnect-uid-fixes.patch` — 5 confirmed fixes, all in
+  `nodelink-js`
 - `scrypted-reolink-native-cache-ttl-fix.patch` — 3 fixes, in this repo
   (the cache TTL fix the filename refers to, plus two recurring
   build-error fixes — Fix 4 and Fix 5 below — folded in since they keep
   resurfacing given our environment)
+- `nodelink-js-watchdog-relogin-fix.patch` — Fix 7, in `nodelink-js`
+  (`src/rfc/rfc4571-server.ts` only). Added 2026-10-13 after an NVR
+  firmware-update reboot left every camera dead until a plugin restart.
+- `nodelink-js-dead-pooled-socket-fix.patch` — **committed to the fork's
+  `main`** (commit `b6a5a82`, "fixing socket stuff"), so it is part of
+  what gets built, and has to be reapplied with the others after an
+  upstream update to keep the fork as it is. Still a defect found by
+  reading the socket pool code (see its own section below), never
+  confirmed as the cause of any observed failure — it was in the fork
+  during the 2026-10-13 outage and neither caused nor prevented it.
 
 Built and verified against `nodelink-js` v0.7.1 and
 `scrypted-reolink-native` @ 0.5.65 (commit `fd957cb`).
@@ -30,6 +41,8 @@ cd nodelink-js
 git fetch upstream --tags   # upstream = apocaliss92/nodelink-js
 git checkout <new-version-tag>
 git apply --3way path/to/nodelink-js-reconnect-uid-fixes.patch
+git apply --3way path/to/nodelink-js-watchdog-relogin-fix.patch
+git apply --3way path/to/nodelink-js-dead-pooled-socket-fix.patch
 npm install && npm run build
 
 # scrypted-reolink-native
@@ -40,7 +53,14 @@ npm install && npm run build
 npm run scrypted-deploy scrypted.josephalexander.org
 ```
 
-If `git apply --3way` fails outright (rather than leaving conflict
+If `git apply --3way` fails on the very first hunk with `patch failed`
+/ `patch does not apply` against code that should match, suspect line
+endings before anything else: a patch file copied into WSL by way of
+Windows picks up CRLF and then no hunk matches. Check with `file
+<patch> <target-file>` and retry with `git apply --3way
+--ignore-whitespace <patch>` — that is what fixed it for Fix 7's patch.
+
+If `git apply --3way` otherwise fails outright (rather than leaving conflict
 markers to resolve), fall back to `patch -p1 --fuzz=3 < file.patch` — it's
 looser but may leave `.rej` files for hunks it can't place; check those
 by hand against the descriptions below.
@@ -187,6 +207,172 @@ recurring once they did — this one is tied to *our* choice to link
 `@scrypted/sdk` locally rather than use upstream's pinned npm version
 (see "SDK version split" below). As long as that setup stands, expect
 this to keep recurring on fresh pulls.
+
+## Fix 6: Escalating socket-pool backoff couldn't actually escalate — CONFIRMED
+
+**Symptom:** after the NVR resets a channel's connection (`ECONNRESET`
+from the NVR mid-login — different from the NVR being fully down, which
+is a separate, non-bug scenario: see "ECONNREFUSED is not a bug" below),
+that one channel keeps failing and retrying roughly every 60–90 seconds
+indefinitely, never recovering, while other channels are fine. Debug log
+shows the per-host failure counter repeatedly resetting to 1-2 just as
+it should be climbing toward the 120s cap:
+```
+1:09:20  failure #6 → cooldown 80s
+1:10:23  failure #1/2 before cooldown   ← counter reset
+1:11:05  failure #6 → cooldown 80s
+1:12:08  failure #1/2 before cooldown   ← reset again
+```
+
+**Root cause:** `SOCKET_POOL_FAILURE_WINDOW_MS` (60s) was shorter than
+`SOCKET_POOL_MAX_COOLDOWN_MS` (120s). Once the cooldown itself ran past
+60 seconds, the failure-window had already expired by the time the next
+attempt happened, so the failure counter reset to zero before it could
+climb further. The escalating backoff (5s → 10s → 20s → 40s → 80s → cap)
+was structurally incapable of reaching its own cap — it would climb to
+~80s, reset, and start over, forever hammering the NVR roughly every
+60–90s without ever backing off enough to let whatever's wedged on the
+NVR's side clear on its own.
+
+**Fix (`nodelink-js`):** `SOCKET_POOL_FAILURE_WINDOW_MS` raised from
+60s to 300s — comfortably longer than the 120s max cooldown, so the
+window can no longer expire mid-cooldown.
+
+**Status: confirmed.** Reproduced by manually rebooting the NVR
+mid-session; before this fix a channel got stuck in the reset loop
+above and didn't recover on its own. After deploying the fix (and
+bumping the plugin's own version number so the deploy definitely took —
+see "Overwrite protection" below), the same reboot no longer wedged
+any channel.
+
+### ECONNREFUSED is not a bug — don't chase it
+
+Worth telling apart from Fix 6's `ECONNRESET` symptom: a burst of
+`connect ECONNREFUSED` for a few minutes, all channels at once, with
+clean recovery afterward and no stuck state, just means the NVR's
+Baichuan service was actually down (e.g. mid-reboot) and nothing was
+listening on port 9000 yet. The plugin's retry/backoff handled that
+correctly on its own in every log where we saw it — that pattern isn't
+something to patch, it's confirmation the reconnect logic is working.
+
+## Fix 7: Watchdog restart reused a logged-out dedicated session forever
+
+**Symptom:** after the NVR reboots (seen 2026-10-13, firmware update),
+*every* camera stays unavailable in Scrypted indefinitely, although the
+NVR is back and works normally in the Reolink app. Only a plugin restart
+recovers it, and that recovers it immediately. Per camera, on a fixed
+~15 second cycle, all cameras in lockstep:
+```
+[native-rfc4571 ch=N profile=sub] uptime watchdog: restarting (... reason=No stream activity for 10xxxms (threshold=10000ms))
+[BaichuanClient] connected transport=tcp ... sid=tcp-<new each time>
+[BaichuanClient] error {"message":"read ECONNRESET","code":"ECONNRESET"}      <- ~2s later
+[BaichuanClient] disconnected ... lastRxCmdId=3 lastTxCmdId=3   (or lastTxCmdId=4)
+[BaichuanVideoStream] underlying socket closed (channel=N profile=sub) — ending stream for rebuild
+[native-rfc4571 ch=N profile=sub] uptime watchdog: restart complete
+```
+alongside `Reusing existing RFC4571 server for streamKey=... (port=<same
+port every time>)`, and *no* `[SocketPool] Socket connected for tag=`
+lines at all. Motion events keep arriving throughout. Downstream noise
+from the same cause: Rebroadcast `Unable to find sync frame in rtsp
+prebuffer`, failed snapshots, HomeKit `motion recording closed (error
+code: 3)`.
+
+How to tell it from the others: no `ECONNREFUSED` (the NVR is up), no
+`response_code 400` and a full six-entry `Fetched video stream options`
+list (not Fix 1/3), every channel at a fixed ~15s rather than one
+channel at 60–90s (not Fix 6).
+
+**Root cause:** in `createRfc4571TcpServerInternal`
+(`src/rfc/rfc4571-server.ts`), each stream server creates one dedicated
+session (`baseApi.createDedicatedSession`) when it is first built and
+hands that one `BaichuanClient` to its `BaichuanVideoStream` for the
+server's whole life. When the socket dies the client sets `loggedIn =
+false`. The uptime watchdog's `restart()` then only calls `stop()` /
+`start()` on the same stream: `startVideoStream` / `stopVideoStream`
+with an explicit `client` go straight to `sendFrame`, which reopens the
+TCP socket (`connect()`) but never calls `login()`. The NVR resets the
+unauthenticated socket. The one path that would recover — stream
+`"close"` → server `close()` → dedicated session released → next request
+builds a new server and session through the socket pool, which does log
+in — is disabled exactly then, because the `"close"` handler returns
+early while `restarting` is true, and the reset always lands mid-restart.
+So the loop sustains itself with no backoff, and nothing short of
+discarding the server objects (plugin restart) ends it.
+
+**Fix (`nodelink-js`):** two changes in `restart()`:
+- Before `stop()`/`start()`, if there is a dedicated session and its
+  client is not `loggedIn`, call `client.login()`; if that throws, call
+  `close()` so the next request rebuilds through the pool (which has its
+  own backoff).
+- A `closedDuringRestart` flag, set by the `"close"` handler when it
+  fires mid-restart and checked after `start()` returns; if set, tear
+  the server down instead of reporting `restart complete` on a dead
+  stream.
+
+**Status: applied, not yet confirmed.** Diagnosed from logs plus reading
+the code (fork `main` at `b6a5a82`, v0.7.1; the same code is still in
+upstream 0.12.4); not reproduced first. Written without a typecheck or
+build. To confirm: reboot the NVR and look for `uptime watchdog:
+dedicated session is logged out — logging in again` once per stream
+followed by video resuming, or `teardown (...)` lines followed by fresh
+connections if the NVR was not ready yet. Either way the endless ~15s
+loop should be gone. Update this status once that has been seen.
+
+## In the fork, unconfirmed: dead pooled socket can be reused after it closes
+
+**What it is:** in `acquirePooledSocket()`, the busy-reuse branch (an
+existing pool entry with `refCount > 0`) hands back `existing.client`
+unconditionally — no check that the underlying socket is still
+connected. The idle-reuse branch (`refCount === 0`) *does* check
+(`existing.client.loggedIn`, re-logging in if needed) before reuse.
+Separately, nothing anywhere evicts a pool entry when its socket
+actually closes — every `socketPool.delete()` call site is on an
+explicit path (recreate, idle-close timer), never a close-event
+handler. Combined: if a socket dies while still referenced, every
+subsequent acquire for that tag can keep handing out the same dead
+client indefinitely, only reachable back to a working state once
+`refCount` drops to 0 — which isn't guaranteed if a holder errors out
+without releasing.
+
+**Current state:** committed to the fork's `main` (`b6a5a82`), so it is
+live in whatever is built from the fork. It does not help with Fix 7's
+failure: it only checks liveness when a socket is acquired from the
+pool, and that loop never goes back to the pool.
+
+**Why it's not merged into the confirmed patch:** it's a real defect
+found by reading the code, not by reproducing a failure. The one time
+we went looking for its specific symptom (`[SocketPool] Reusing active
+socket` repeating alongside socket-closed errors) in an actual failure
+log, that log turned out to be Fix 6's bug instead — zero occurrences
+of the dead-socket-reuse log lines in it.
+
+**Fix, if/when it's needed** (`nodelink-js`,
+`nodelink-js-dead-pooled-socket-fix.patch`): extend the busy-reuse
+branch with the same `isSocketConnected()` / `loggedIn` check the idle
+branch already has, falling through to recreate if either is false.
+The replacement entry carries over the old entry's `refCount`, since
+`releasePooledSocket()` looks entries up by tag rather than by
+identity — holders of the dead client will still release against the
+tag, and without carrying the count over that would incorrectly drive
+a freshly-created (and still in-use) socket's refCount to zero.
+
+**If this one's symptom ever does show up** and the patch demonstrably
+handles it (its own log line is `[SocketPool] Active socket for tag=...
+is dead ... — recreating`): move this section up to a numbered,
+confirmed fix.
+
+## Overwrite protection (not a patch — a version bump)
+
+Not in either patch file — just bump the plugin's own version number
+past whatever upstream is on before deploying (e.g. `"version":
+"99.0.0"` in `scrypted-reolink-native/package.json`). Scrypted only
+offers an update when the npm registry has a *higher* version than
+what's installed, so this keeps an update (manual or via a scheduler
+plugin) from silently overwriting this build with vanilla upstream —
+same plugin ID throughout, so no camera re-adoption or HomeKit
+re-pairing. Also doubles as a quick sanity check that a deploy actually
+took: the version shown in the Scrypted UI should match what you just
+set.
 
 ---
 
