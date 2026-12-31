@@ -393,6 +393,13 @@ export class ReolinkNativeNvrDevice
   async getDevice(nativeId: string): Promise<ReolinkCamera> {
     let device = this.cameraNativeMap.get(nativeId);
 
+    // Moved to a direct connection but still listed under this NVR until its
+    // first refresh. Not added to cameraNativeMap, so this NVR neither
+    // forwards events to it nor counts it as one of its channels.
+    if (!device && this.plugin.resolveConnection(nativeId)?.mode === "direct") {
+      return (await this.plugin.getDevice(nativeId)) as ReolinkCamera;
+    }
+
     if (!device) {
       if (nativeId.endsWith(batteryCameraSuffix)) {
         device = new ReolinkCamera(nativeId, this.plugin, {

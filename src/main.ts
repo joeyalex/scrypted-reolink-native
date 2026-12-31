@@ -39,6 +39,7 @@ import {
   normalizeUid,
   type BaichuanTransport,
 } from "./connect";
+import { applyPendingSwitch, type ConnectionState } from "./direct-connection";
 import {
   EMAIL_PUSH_SERVER_NATIVE_ID,
   EmailPushServerDevice,
@@ -241,9 +242,37 @@ class ReolinkNativePlugin
       return this.devices.get(nativeId)!;
     }
 
+    // A camera moved back to its NVR is still listed under the plugin until
+    // its first refresh, so hand it to the NVR.
+    const connection = this.resolveConnection(nativeId);
+    if (
+      connection?.mode === "nvr" &&
+      sdk.deviceManager.getNativeIds().includes(connection.nvrNativeId)
+    ) {
+      const nvr = await this.getDevice(connection.nvrNativeId);
+      return await nvr.getDevice(nativeId);
+    }
+
     const newCamera = this.createCamera(nativeId);
     this.devices.set(nativeId, newCamera);
     return newCamera;
+  }
+
+  /**
+   * How a camera should connect, applying any switch requested before the
+   * restart. Undefined for cameras that were never moved. Only call this for
+   * a camera that has no live instance.
+   */
+  resolveConnection(nativeId: ScryptedNativeId): ConnectionState | undefined {
+    if (!nativeId || !sdk.deviceManager.getNativeIds().includes(nativeId))
+      return undefined;
+    return applyPendingSwitch(
+      sdk.deviceManager.getDeviceStorage(nativeId),
+      (nvrNativeId) =>
+        sdk.deviceManager.getNativeIds().includes(nvrNativeId)
+          ? sdk.deviceManager.getDeviceStorage(nvrNativeId)
+          : undefined,
+    );
   }
 
   async createDevice(

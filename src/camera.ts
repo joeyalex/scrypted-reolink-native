@@ -95,12 +95,22 @@ import {
   type BaichuanConnectionCallbacks,
   type BaichuanConnectionConfig,
 } from "./baichuan-base";
-import { normalizeUid, type BaichuanTransport } from "./connect";
+import {
+  createBaichuanApi,
+  normalizeUid,
+  type BaichuanTransport,
+} from "./connect";
 import {
   convertDebugLogsToApiOptions,
   getApiRelevantDebugLogs,
   getDebugLogChoices,
 } from "./debug-options";
+import {
+  compareIdentity,
+  describeDirectError,
+  readConnectionState,
+  writeConnectionState,
+} from "./direct-connection";
 import { EMAIL_PUSH_SERVER_NATIVE_ID } from "./email-push-server-device";
 import ReolinkNativePlugin from "./main";
 import { ReolinkNativeMultiFocalDevice } from "./multifocal";
@@ -264,6 +274,89 @@ export class ReolinkCamera
         this.getBaichuanLogger()?.log(
           `Stream list refreshed: ${streams.map((s) => s.name).join(", ") || "none"}`,
         );
+      },
+    },
+    snapshotStream: {
+      title: "Snapshot Stream",
+      description:
+        "Which stream snapshots are taken from. Sub matches the framing of " +
+        "the sub stream, so HomeKit thumbnails line up with the live view. " +
+        "Use Main for full resolution, or if a camera fails to return a Sub " +
+        "snapshot.",
+      type: "string",
+      choices: ["Sub", "Main"],
+      defaultValue: "Sub",
+    },
+    // Moving an NVR camera to its own IP while keeping its nativeId, and so
+    // its HomeKit pairing. See direct-connection.ts.
+    directStatus: {
+      group: "Direct Connection",
+      title: "Status",
+      description:
+        "Connect to this camera at its own IP instead of through the NVR, " +
+        "without re-pairing HomeKit.",
+      type: "string",
+      readonly: true,
+      hide: true,
+      defaultValue: "Connected through the NVR",
+    },
+    directIpAddress: {
+      group: "Direct Connection",
+      title: "Camera IP Address",
+      description: "The camera's own address, not the NVR's.",
+      type: "string",
+      hide: true,
+    },
+    directUsername: {
+      group: "Direct Connection",
+      title: "Camera Username",
+      type: "string",
+      defaultValue: "admin",
+      hide: true,
+    },
+    directPassword: {
+      group: "Direct Connection",
+      title: "Camera Password",
+      description:
+        "The camera's own password, which can differ from the NVR's.",
+      type: "password",
+      hide: true,
+    },
+    directCheck: {
+      group: "Direct Connection",
+      title: "Check Camera",
+      description:
+        "Save the address and password first. Logs in to the camera and " +
+        "confirms it is this one. Changes nothing.",
+      type: "button",
+      hide: true,
+      onPut: async () => {
+        await this.runDirectAction(() => this.checkDirectConnection());
+      },
+    },
+    directMove: {
+      group: "Direct Connection",
+      title: "Move to Direct Connection",
+      description:
+        "Runs the same check, then switches this camera over. The plugin " +
+        "restarts after about 15 seconds, which briefly interrupts all its " +
+        "cameras.",
+      type: "button",
+      hide: true,
+      onPut: async () => {
+        await this.runDirectAction(() => this.moveToDirectConnection());
+      },
+    },
+    directMoveBack: {
+      group: "Direct Connection",
+      title: "Move Back to NVR",
+      description:
+        "Reconnect through the NVR this camera came from. The plugin " +
+        "restarts after about 15 seconds.",
+      type: "button",
+      hide: true,
+      onPut: async () => {
+        await this.runDirectAction(() => this.moveBackToNvr());
       },
     },
     multifocalInfo: {
@@ -1065,6 +1158,9 @@ export class ReolinkCamera
       options.type === "multi-focal-udp";
     this.isOnNvr = !!this.nvrDevice || !!this.multiFocalDevice?.nvrDevice;
     this.protocol = transport;
+    // Here rather than in init(), which stops early if the camera can't be
+    // reached: that is exactly when "Move Back to NVR" is needed.
+    this.showDirectConnectionSettings();
 
     setTimeout(async () => {
       if (this.motionDetected) {
@@ -3121,6 +3217,201 @@ export class ReolinkCamera
     await this.storageSettings.putSetting(key, value);
   }
 
+  private showDirectConnectionSettings(): void {
+    const { settings } = this.storageSettings;
+    const state = readConnectionState(this.storage);
+    const canMove = !!this.nvrDevice && this.options.type === "regular";
+    const canMoveBack = !this.nvrDevice && state?.mode === "direct";
+
+    settings.directStatus.hide = !canMove && !canMoveBack;
+    settings.directIpAddress.hide = !canMove;
+    settings.directUsername.hide = !canMove;
+    settings.directPassword.hide = !canMove;
+    settings.directCheck.hide = !canMove;
+    settings.directMove.hide = !canMove;
+    settings.directMoveBack.hide = !canMoveBack;
+
+    // Replace the message left by the last check or switch.
+    if (state && !state.pending)
+      this.storage.setItem(
+        "directStatus",
+        state.mode === "direct"
+          ? `Set to connect directly (was channel ${state.nvrChannel + 1} on the NVR)`
+          : "Set to connect through the NVR",
+      );
+  }
+
+  private directActionRunning = false;
+
+  /** Button handlers aren't awaited by Scrypted, so report errors here. */
+  private async runDirectAction(action: () => Promise<string>): Promise<void> {
+    if (this.directActionRunning) return;
+    this.directActionRunning = true;
+    const logger = this.getBaichuanLogger();
+    try {
+      this.storageSettings.values.directStatus = "Checking the camera...";
+      const result = await action();
+      logger.log(`[Direct connection] ${result}`);
+      this.storageSettings.values.directStatus = result;
+    } catch (e) {
+      const result = `Nothing was changed: ${describeDirectError(e)}`;
+      logger.error(`[Direct connection] ${result}`);
+      this.storageSettings.values.directStatus = result;
+    } finally {
+      this.directActionRunning = false;
+    }
+  }
+
+  /**
+   * Log in to the camera at its own IP and confirm it can replace the
+   * connection through the NVR. Changes nothing; throws if it can't.
+   */
+  private async checkDirectConnection(): Promise<string> {
+    if (!this.nvrDevice) throw new Error("this camera isn't on an NVR.");
+
+    const {
+      directIpAddress,
+      directUsername: username,
+      directPassword: password,
+    } = this.storageSettings.values;
+    const host = directIpAddress?.trim();
+    if (!host || !username || !password)
+      throw new Error("enter and save the camera's IP, username and password.");
+    if (host === this.nvrDevice.storageSettings.values.ipAddress)
+      throw new Error("that is the NVR's address, not the camera's.");
+
+    const logger = this.getBaichuanLogger();
+    const api = await createBaichuanApi({
+      inputs: { host, username, password, logger },
+      transport: "tcp",
+    });
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        api.login(),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error("timed out while logging in")),
+            45_000,
+          );
+        }),
+      ]);
+
+      const info = await api.getInfo();
+      let uid: string | undefined;
+      try {
+        uid = await api.getUid();
+      } catch (e) {
+        logger.warn("Couldn't read the camera's UID", e?.message || String(e));
+      }
+      const identity = compareIdentity(
+        {
+          nativeId: this.nativeId,
+          uid: this.storageSettings.values.uid,
+          serialNumber: this.info?.serialNumber,
+          model: this.info?.model,
+          name: this.name,
+        },
+        {
+          uid,
+          serialNumber: info.serialNumber,
+          model: info.type,
+          name: info.name,
+        },
+      );
+      if (!identity.same)
+        throw new Error(
+          `the camera at ${host} (${info.name || "unnamed"}, ${info.type || "unknown model"}) ` +
+            `doesn't look like this one: ${identity.reason}.`,
+        );
+
+      const { capabilities } = await api.getDeviceCapabilities(0);
+      const { interfaces, type } = getDeviceInterfaces({
+        capabilities,
+        logger,
+      });
+      // HomeKit treats a camera and a doorbell as different accessories.
+      const currentType = this.providedType ?? this.type;
+      if (type !== currentType)
+        throw new Error(
+          `it would change from ${currentType} to ${type}, which would break HomeKit pairing.`,
+        );
+
+      const { nativeStreams, rtspStreams, rtmpStreams } =
+        await api.buildVideoStreamOptions({
+          onNvr: false,
+          channel: 0,
+          compositeOnly: false,
+          lens: this.storageSettings.values.variantType,
+        });
+      if (!nativeStreams.length)
+        throw new Error("the camera didn't list any native video streams.");
+
+      const names = new Set(
+        [...nativeStreams, ...rtspStreams, ...rtmpStreams].map((s) => s.name),
+      );
+      const missingStreams = (await this.getVideoStreamOptions())
+        .map((s) => s.name)
+        .filter((name) => name && !names.has(name));
+      const missingFeatures = (this.providedInterfaces || []).filter(
+        (i) => !(interfaces as string[]).includes(i),
+      );
+
+      return [
+        `Check passed for ${host}: ${identity.reason}.`,
+        `Streams: ${[...names].join(", ")}.`,
+        missingStreams.length
+          ? `Not available directly: ${missingStreams.join(", ")}. If HomeKit or a dashboard uses one of these, pick another stream first.`
+          : undefined,
+        missingFeatures.length
+          ? `Features it would lose: ${missingFeatures.join(", ")}.`
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" ");
+    } finally {
+      clearTimeout(timeout);
+      try {
+        await api.close({ reason: "directConnectionCheck" });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async moveToDirectConnection(): Promise<string> {
+    const result = await this.checkDirectConnection();
+
+    // The switch reads raw storage, where a username left at its default
+    // doesn't exist, so store exactly what was just checked.
+    const { directIpAddress, directUsername } = this.storageSettings.values;
+    this.storage.setItem("directIpAddress", directIpAddress.trim());
+    this.storage.setItem("directUsername", directUsername);
+
+    // Only recorded here. This instance is still using the NVR's channel
+    // number, so the values are swapped when it is next constructed.
+    writeConnectionState(this.storage, {
+      mode: "nvr",
+      pending: "direct",
+      nvrNativeId: this.nvrDevice!.nativeId,
+      nvrChannel: this.storageSettings.values.rtspChannel ?? 0,
+    });
+    await sdk.deviceManager.requestRestart();
+    return `Switching to a direct connection when the plugin restarts, in about 15 seconds. ${result}`;
+  }
+
+  private async moveBackToNvr(): Promise<string> {
+    const state = readConnectionState(this.storage);
+    if (state?.mode !== "direct")
+      throw new Error("this camera wasn't moved from an NVR.");
+    if (!sdk.deviceManager.getNativeIds().includes(state.nvrNativeId))
+      throw new Error("the NVR it came from is no longer in Scrypted.");
+
+    writeConnectionState(this.storage, { ...state, pending: "nvr" });
+    await sdk.deviceManager.requestRestart();
+    return "Switching back to the NVR when the plugin restarts, in about 15 seconds.";
+  }
+
   /**
    * Push the singleton E-mail Push Server's manager-side SMTP config
    * down to this camera. Mirrors the per-camera select on the server
@@ -3381,6 +3672,8 @@ export class ReolinkCamera
     const snapshotBuffer = await client.getSnapshot(channelArg, {
       onNvr: this.isOnNvr,
       variant: variantType,
+      streamType:
+        this.storageSettings.values.snapshotStream === "Main" ? "main" : "sub",
       ...(compositeOptions ? { compositeOptions } : {}),
     });
     const mo = await this.createMediaObject(snapshotBuffer, "image/jpeg");
