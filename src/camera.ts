@@ -3262,6 +3262,30 @@ export class ReolinkCamera
     }
   }
 
+  /** What the NVR currently reports for this camera's channel. */
+  private async getNvrChannelIdentity(): Promise<{
+    ip?: string;
+    model?: string;
+    name?: string;
+  }> {
+    const logger = this.getBaichuanLogger();
+    const channel = this.storageSettings.values.rtspChannel ?? 0;
+    try {
+      const api = await this.ensureClient();
+      const info = await api.getInfo(channel, { timeoutMs: 5_000 });
+      const network = await api
+        .getNetworkInfo(channel)
+        .catch((): undefined => undefined);
+      return { ip: network?.ip, model: info.type, name: info.name };
+    } catch (e) {
+      logger.warn(
+        "Couldn't read this channel's details from the NVR",
+        e?.message || String(e),
+      );
+      return {};
+    }
+  }
+
   /**
    * Log in to the camera at its own IP and confirm it can replace the
    * connection through the NVR. Changes nothing; throws if it can't.
@@ -3304,20 +3328,16 @@ export class ReolinkCamera
       } catch (e) {
         logger.warn("Couldn't read the camera's UID", e?.message || String(e));
       }
+      const onNvr = await this.getNvrChannelIdentity();
       const identity = compareIdentity(
         {
           nativeId: this.nativeId,
           uid: this.storageSettings.values.uid,
-          serialNumber: this.info?.serialNumber,
-          model: this.info?.model,
-          name: this.name,
+          ip: onNvr.ip,
+          model: onNvr.model || this.info?.model,
+          names: [this.name, onNvr.name],
         },
-        {
-          uid,
-          serialNumber: info.serialNumber,
-          model: info.type,
-          name: info.name,
-        },
+        { ip: host, uid, model: info.type, name: info.name },
       );
       if (!identity.same)
         throw new Error(

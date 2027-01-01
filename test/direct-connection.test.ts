@@ -102,47 +102,74 @@ describe("applyPendingSwitch", () => {
 });
 
 describe("compareIdentity", () => {
-  const expected = {
-    nativeId: "n-nvr-95270000ABCDEFGH-cam",
-    serialNumber: "00000000000000",
-    model: "RLC-1212A",
-    name: "Gate",
-  };
+  const ip = "10.0.0.50";
 
   it("trusts the UID over everything else", () => {
-    expect(compareIdentity(expected, { uid: "95270000abcdefgh" }).same).toBe(
-      true,
-    );
+    const expected = {
+      nativeId: "n-nvr-95270000ABCDEFGH-cam",
+      model: "RLC-1212A",
+      names: ["Gate"],
+    };
+    expect(
+      compareIdentity(expected, { ip, uid: "95270000abcdefgh" }).same,
+    ).toBe(true);
     expect(
       compareIdentity(
-        { ...expected, uid: "95270000ABCDEFGH" },
-        { uid: "9527000099999999", model: "RLC-1212A", name: "Gate" },
+        { ...expected, uid: "95270000ABCDEFGH", ip },
+        { ip, uid: "9527000099999999", model: "RLC-1212A", name: "Gate" },
       ).same,
     ).toBe(false);
   });
 
-  it("does not match on an all-zero serial", () => {
+  // B1200 kit cameras report an empty UID.
+  const kit = {
+    nativeId: "n-nvr-Garage Entry-cam",
+    model: "B1200",
+    names: ["Garage Entry"],
+  };
+
+  it("matches a camera without a UID by model and name", () => {
+    const actual = { ip, uid: "", model: "B1200", name: "Garage Entry" };
+    expect(compareIdentity(kit, actual).same).toBe(true);
+    // Renamed in Scrypted; the NVR still has the camera's own name.
     expect(
-      compareIdentity(expected, {
-        serialNumber: "00000000000000",
-        model: "RLC-1212A",
-        name: "Driveway",
-      }).same,
+      compareIdentity({ ...kit, names: ["Garage", "Garage Entry"] }, actual)
+        .same,
+    ).toBe(true);
+  });
+
+  it("needs both model and name, and says what it expected", () => {
+    const wrongName = compareIdentity(kit, { ip, model: "B1200", name: "Gate" });
+    expect(wrongName.same).toBe(false);
+    expect(wrongName.reason).toContain("Garage Entry, B1200");
+    expect(
+      compareIdentity(kit, { ip, model: "B800", name: "Garage Entry" }).same,
+    ).toBe(false);
+    expect(compareIdentity(kit, { ip, model: "B1200" }).same).toBe(false);
+    expect(
+      compareIdentity({ names: [undefined] }, { ip, uid: "" }).same,
     ).toBe(false);
   });
 
-  it("needs both model and name without a UID or serial", () => {
+  it("accepts the address the NVR lists, but ignores a different one", () => {
+    const renamed = { ip, model: "B1200", name: "Camera1" };
+    expect(compareIdentity({ ...kit, ip }, renamed).same).toBe(true);
+    expect(compareIdentity({ ...kit, ip: "10.0.0.2" }, renamed).same).toBe(
+      false,
+    );
     expect(
-      compareIdentity(expected, { model: "RLC-1212A", name: "Gate" }).same,
+      compareIdentity(
+        { ...kit, ip: "10.0.0.2" },
+        { ...renamed, name: "Garage Entry" },
+      ).same,
     ).toBe(true);
-    expect(compareIdentity(expected, { model: "RLC-1212A" }).same).toBe(false);
   });
 });
 
 describe("describeDirectError", () => {
   it("explains a camera that hangs up before login", () => {
     expect(describeDirectError(new Error("Baichuan socket closed"))).toContain(
-      "stay on the NVR",
+      "only one connection",
     );
   });
 });

@@ -26,8 +26,14 @@ so a new Scrypted device ID, and HomeKit sees a new accessory.
 Stream names stay the same. Stream IDs contain the channel, so the camera's
 rebroadcast RTSP path can change.
 
-B1200 kit cameras can't be moved while the NVR uses them: they close the
-connection before login.
+**Identity check:** the UID decides when there is one. UID-less cameras (B1200
+and other kit cameras) match if the NVR lists the same address for the channel,
+or else by model and name. `serialNumber` is not used: it isn't stable (it has
+been seen to change on the same camera), and comparing it rejected a B1200.
+
+B1200 kit cameras on stock firmware can't be moved while the NVR uses them:
+they accept one connection and close any other before login. They need firmware
+with a raised `support_total_users`.
 
 ## Snapshot Stream setting
 

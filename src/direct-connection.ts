@@ -118,28 +118,41 @@ export function applyPendingSwitch(
   return next;
 }
 
-export interface CameraIdentity {
+/** What is known about this camera from its NVR and from Scrypted. */
+export interface ExpectedCamera {
+  nativeId?: string;
   uid?: string;
-  serialNumber?: string;
+  /** Address the NVR lists for the channel, if it reports one. */
+  ip?: string;
+  model?: string;
+  /** The names it goes by. Scrypted's can differ from the NVR's. */
+  names: (string | undefined)[];
+}
+
+/** What the camera answering at an address says about itself. */
+export interface ActualCamera {
+  /** The address it answered on. */
+  ip: string;
+  uid?: string;
   model?: string;
   name?: string;
 }
 
 const norm = (v?: string) => v?.trim().toLowerCase() || undefined;
-// Some firmwares report an all-zero serial, which would "match" any camera.
-const normSerial = (v?: string) => {
-  const s = norm(v);
-  return s && !/^0+$/.test(s) ? s : undefined;
-};
 
 /**
  * Decide whether the camera answering at an IP is the one behind the NVR
- * channel. A UID or serial number that both sides report is decisive either
- * way. Only when neither can be compared do we fall back to model *and* name.
+ * channel. A UID that both sides report is decisive either way. Without one
+ * (B1200 and other kit cameras have none), the NVR listing that same address
+ * for the channel is enough; otherwise model *and* name must match.
+ *
+ * Deliberately ignores `serialNumber`: despite its name it isn't a stable
+ * identifier. It has been seen to change on the same camera, so the value read
+ * through the NVR and the one read directly needn't agree.
  */
 export function compareIdentity(
-  expected: CameraIdentity & { nativeId?: string },
-  actual: CameraIdentity,
+  expected: ExpectedCamera,
+  actual: ActualCamera,
 ): { same: boolean; reason: string } {
   const uid = norm(actual.uid);
   // Adoption puts the UID in the nativeId, so that works even if it was
@@ -151,27 +164,27 @@ export function compareIdentity(
       ? { same: true, reason: "UID matches" }
       : { same: false, reason: "the UID belongs to a different camera" };
 
-  const serial = normSerial(actual.serialNumber);
-  if (serial && normSerial(expected.serialNumber))
-    return normSerial(expected.serialNumber) === serial
-      ? { same: true, reason: "serial number matches" }
-      : {
-          same: false,
-          reason: "the serial number belongs to a different camera",
-        };
+  // Only a match counts: the NVR may have no address for it, or a stale one.
+  if (norm(expected.ip) && norm(expected.ip) === norm(actual.ip))
+    return { same: true, reason: "the NVR lists this address for it" };
 
-  const same =
-    !!norm(actual.model) &&
-    !!norm(actual.name) &&
-    norm(actual.model) === norm(expected.model) &&
-    norm(actual.name) === norm(expected.name);
-  return same
-    ? { same, reason: "model and name match (no UID or serial to compare)" }
-    : {
-        same,
-        reason:
-          "there was no UID or serial number to compare, and the model and name don't both match",
-      };
+  const model = norm(actual.model);
+  const name = norm(actual.name);
+  if (
+    model &&
+    name &&
+    model === norm(expected.model) &&
+    expected.names.some((n) => norm(n) === name)
+  )
+    return { same: true, reason: "model and name match (no UID to compare)" };
+
+  const names = [...new Set(expected.names.filter((n) => norm(n)))];
+  return {
+    same: false,
+    reason:
+      `there was no UID to compare, and the model and name don't both match ` +
+      `(expected ${names.join(" or ") || "unnamed"}, ${expected.model || "unknown model"})`,
+  };
 }
 
 /** Turn a connection error into something that says what to do about it. */
@@ -180,8 +193,8 @@ export function describeDirectError(e: unknown): string {
   if (/socket closed|ECONNRESET|EPIPE/i.test(msg))
     return (
       `the camera closed the connection before login (${msg}). NVR kit cameras ` +
-      `such as the B1200 do this while the NVR is using them, so they need to ` +
-      `stay on the NVR.`
+      `such as the B1200 accept only one connection on stock firmware, and the ` +
+      `NVR is using it.`
     );
   if (/ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|timed? ?out/i.test(msg))
     return `couldn't reach a Reolink camera at that address (${msg}).`;
